@@ -1,0 +1,11 @@
+build/
+build-*/
+logs/
+*.log
+__pycache__/
+*.pyc
+.venv/
+pack-*/
+mantle-ergo.json
+*.gguf
+*.safetensors

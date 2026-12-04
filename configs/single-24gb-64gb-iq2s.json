@@ -1,0 +1,43 @@
+{
+  "exe": "./build/mantle-ergo",
+  "args": [
+    "--pack",
+    "./pack-ergo-iq2s",
+    "--gpus",
+    "0",
+    "--draft-gpu",
+    "-1",
+    "--ssd-cache",
+    "42",
+    "--max-context",
+    "8192",
+    "--profile",
+    "./data/ergo_coder.prof",
+    "--max-draft",
+    "5"
+  ],
+  "cwd": ".",
+  "tokenizer": "./pack-ergo-iq2s/tokenizer",
+  "model_name": "amazon-ergo-iq2s-mantle",
+  "sampling": {
+    "temperature": 0.0,
+    "top_p": 1.0
+  },
+  "reasoning_effort": "medium",
+  "port": 8052,
+  "host": "127.0.0.1",
+  "open_browser": false,
+  "thinking_budget": 200,
+  "fit_max_tokens": true,
+  "env": {
+    "ERGO_COLD_MODE": "strata",
+    "ERGO_PREFETCH": "0",
+    "ERGO_MIN_KEEP": "3",
+    "ERGO_EARLY_KEEP": "2",
+    "ERGO_DDR4_LAYER_CAP": "4",
+    "ERGO_SUB_MIN_RATIO": "0.65",
+    "ERGO_SUB_MAX_DROP": "0.14",
+    "ERGO_NORM_MODE": "3",
+    "ERGO_L2_MAX_BOOST": "1.65"
+  }
+}

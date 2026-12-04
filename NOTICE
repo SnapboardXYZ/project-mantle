@@ -1,0 +1,10 @@
+Project Mantle Acknowledgements & Notices
+=========================================
+
+- Tiered MoE memory architecture, serving studio, and low-bit CUDA/AVX2 kernel foundations build upon:
+  - Strata (https://github.com/Niko1221/Strata, MIT License)
+  - Project Maya by Peasant Smith / @mw00 & @needmorevram (https://github.com/mw00/project-maya, MIT License)
+- Ordered candidate pool warm-expert substitution inspired by PROMETHEVS by Ryan Flavell / MAGNVS Ltd
+  (https://github.com/Magnvs7/Promethevs, CC BY 4.0 report).
+- CPU quantized dot-product reference traits via ggml / llama.cpp (https://github.com/ggml-org/llama.cpp, MIT License).
+- Model architecture and tokenizers: Amazon-FMR/Ergo and Amazon-FMR/Ergo-dspark (subject to Amazon's model license).
