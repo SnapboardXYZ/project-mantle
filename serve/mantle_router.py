@@ -53,9 +53,9 @@ GEAR_OVERRIDES = {
         "sub_min_ratio=0.66 sub_drop=0.14 sub_kc=24 ddr4_layer_cap=5 ddr4_tok_cap=2 ddr4_heavy_share=0.20 norm_mode=3 l2_boost=1.50"
     ),
     "precision": (
-        "cold_mode=strata allow_sub=1 max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=3 "
-        "early_keep=4 min_keep=7 r0_share=0.10 vram_strict=1 exact_ctrl=1 gpu_aff=0.02 aff_min_vram=40 "
-        "sub_min_ratio=0.65 sub_drop=0.15 sub_kc=26 ddr4_layer_cap=18 ddr4_tok_cap=4 ddr4_heavy_share=0.18 norm_mode=2 l2_boost=1.25"
+        "cold_mode=strata allow_sub=1 max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=1 "
+        "early_keep=3 min_keep=6 r0_share=0.14 vram_strict=1 exact_ctrl=1 gpu_aff=0.02 aff_min_vram=40 "
+        "sub_min_ratio=0.66 sub_drop=0.14 sub_kc=26 ddr4_layer_cap=6 ddr4_tok_cap=2 ddr4_heavy_share=0.18 norm_mode=3 l2_boost=1.40"
     ),
     "lossless": (
         "cold_mode=exact allow_sub=0 max_draft=5 dspark_conf=0.24 draft_cost=0.12 sub_keep=8 ram_keep=8 "
@@ -105,13 +105,70 @@ def _sys_text(content: object) -> str:
 
 
 _ACTION_RE = re.compile(
-    r"\b(read|edit|write|bash|grep|glob|ls|inspect|examine|open|view|cat|search|find|list|"
-    r"run|execute|compile|build|test|commit|diff|patch|modify|refactor|git|npm|pytest|cargo|cmake|"
+    r"@thread:|\bthr_[a-z0-9]+\b"
+    r"|\b(read|edit|write|bash|grep|glob|ls|inspect|examine|open|view|cat|search|find|list|"
+    r"run|execute|compile|build|test|commit|diff|patch|modify|refactor|continue|resume|fix|debug|"
+    r"check|status|show|create|add|update|delete|remove|deploy|git|npm|pytest|cargo|cmake|"
     r"license|readme|makefile|dockerfile)\b"
     r"|[\w./\\-]+\.[A-Za-z0-9]{1,8}\b",
     re.I,
 )
 _NO_TOOL_RE = re.compile(r"\b(without (?:using )?(?:any )?tools?|do not use (?:any )?tools?)\b", re.I)
+
+
+def _first_sentence(desc: str, max_len: int) -> str:
+    d = " ".join((desc or "").split())
+    if len(d) <= max_len:
+        return d
+    m = re.match(r"^(.{20," + str(max_len) + r"}?[.!?])(?:\s|$)", d)
+    if m:
+        return m.group(1)
+    return d[: max_len - 1].rstrip() + "…"
+
+
+def _compact_schema(schema: object) -> object:
+    if not isinstance(schema, dict):
+        return schema
+    out: dict = {}
+    for k, v in schema.items():
+        if k == "description" and isinstance(v, str):
+            out[k] = _first_sentence(v, 96)
+        elif k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _compact_schema(pv) for pk, pv in v.items()}
+        elif k == "items":
+            out[k] = _compact_schema(v)
+        elif k in ("anyOf", "oneOf", "allOf") and isinstance(v, list):
+            out[k] = [_compact_schema(x) for x in v]
+        else:
+            out[k] = v
+    return out
+
+
+def _compact_tools(body: dict) -> None:
+    tools = body.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return
+    compacted = []
+    for t in tools:
+        if not isinstance(t, dict):
+            compacted.append(t)
+            continue
+        fn = t.get("function")
+        if isinstance(fn, dict):
+            fn2 = dict(fn)
+            if isinstance(fn2.get("description"), str):
+                fn2["description"] = _first_sentence(fn2["description"], 180)
+            if isinstance(fn2.get("parameters"), dict):
+                fn2["parameters"] = _compact_schema(fn2["parameters"])
+            compacted.append({**t, "function": fn2})
+        else:
+            t2 = dict(t)
+            if isinstance(t2.get("description"), str):
+                t2["description"] = _first_sentence(t2["description"], 180)
+            if isinstance(t2.get("parameters"), dict):
+                t2["parameters"] = _compact_schema(t2["parameters"])
+            compacted.append(t2)
+    body["tools"] = compacted
 
 
 def _should_require_initial_tool(body: dict, has_tools: bool) -> bool:
@@ -139,6 +196,41 @@ def _should_require_initial_tool(body: dict, has_tools: bool) -> bool:
     return bool(_ACTION_RE.search(u_txt))
 
 
+def _compact_skills_xml(skills_block: str, u_txt: str) -> str:
+    kept = []
+    for m in re.finditer(r"<skill>\s*<name>(.*?)</name>.*?</skill>", skills_block, flags=re.S):
+        sname = m.group(1).strip()
+        if sname and re.search(rf"(?:\b|/|\$){re.escape(sname)}\b", u_txt, re.I):
+            kept.append(m.group(0).strip())
+    if not kept:
+        return ""
+    return "<skills>\n" + "\n".join(kept) + "\n</skills>"
+
+
+def _compact_project_context(pc_block: str, u_txt: str) -> str:
+    blocks = list(re.finditer(r'<project_instructions\s+path="([^"]*)"[^>]*>(.*?)</project_instructions>', pc_block, flags=re.S))
+    if not blocks:
+        return pc_block.strip()[:1500]
+    out_parts = ["Project context:"]
+    for b in blocks:
+        path_str, body_txt = b.group(1), b.group(2).strip()
+        norm_p = path_str.replace("\\", "/").lower()
+        if norm_p.endswith("/.pi/agent/agents.md"):
+            # Global user AGENTS.md: keep directness style, only include domain-specific notes if relevant
+            out_parts.append("- Act directly without preamble; keep replies to 1-2 sentences unless detail is requested.")
+            if re.search(r"\b(runescape|osrs|jagex|bot|botting|grind)\b", u_txt, re.I):
+                m_rs = re.search(r"## RuneScape.*?(?=\n## |\Z)", body_txt, flags=re.S)
+                if m_rs:
+                    out_parts.append(m_rs.group(0).strip())
+            if re.search(r"\b(image|png|comfy|generate picture|photo|draw)\b", u_txt, re.I):
+                m_im = re.search(r"## Generating images.*?(?=\n## |\Z)", body_txt, flags=re.S)
+                if m_im:
+                    out_parts.append(m_im.group(0).strip())
+        else:
+            out_parts.append(f'<project_instructions path="{path_str}">\n{body_txt[:1200]}\n</project_instructions>')
+    return "\n".join(out_parts)
+
+
 def _normalize_harness_messages(body: dict, has_tools: bool) -> None:
     msgs = body.get("messages")
     if not isinstance(msgs, list) or not msgs:
@@ -152,25 +244,82 @@ def _normalize_harness_messages(body: dict, has_tools: bool) -> None:
     )
     if not is_pi_harness:
         return
-    cleaned = re.sub(r"<(?:tools|docs)>.*?</(?:tools|docs)>\s*", "", sys0, flags=re.S)
-    if has_tools:
-        cleaned = re.sub(r"<cwd>.*?</cwd>", "<cwd>\n.\n</cwd>", cleaned, flags=re.S)
-    else:
-        cleaned = re.sub(r"<(?:cwd|rules)>.*?</(?:cwd|rules)>\s*", "", cleaned, flags=re.S)
+
+    u_txt = "\n".join(
+        _sys_text(m.get("content"))
+        for m in msgs[1:]
+        if isinstance(m, dict) and m.get("role") == "user"
+    )
+
+    if not has_tools:
+        cleaned = re.sub(
+            r"<(?:tools|docs|cwd|rules|skills|addendum|project_context)>.*?</(?:tools|docs|cwd|rules|skills|addendum|project_context)>\s*",
+            "",
+            sys0,
+            flags=re.S,
+        )
         cleaned = cleaned.replace(
             "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
             "",
-        )
-    rem = cleaned.strip()
+        ).strip()
+        rest = list(msgs[1:])
+        if cleaned:
+            for i, m in enumerate(rest):
+                if isinstance(m, dict) and m.get("role") == "user":
+                    c = m.get("content")
+                    if isinstance(c, str):
+                        rest[i] = {**m, "content": f"{cleaned}\n\n{c}"}
+                    elif isinstance(c, list):
+                        rest[i] = {**m, "content": [{"type": "text", "text": cleaned + "\n\n"}, *c]}
+                    break
+        body["messages"] = rest
+        return
+
+    # Compact harness sections so 16K-ctx IQ2_S Ergo is never drowned in 27 KB of XML boilerplate
+    parts: list[str] = [
+        "Coding agent workspace context (call tools directly; do not narrate plans before calling a tool):"
+    ]
+
+    m_cwd = re.search(r"<cwd>\s*(.*?)\s*</cwd>", sys0, flags=re.S)
+    if m_cwd and m_cwd.group(1).strip():
+        parts.append(f"Working directory: {m_cwd.group(1).strip()} (use relative paths for files inside this directory)")
+
+    if "<addendum>" in sys0:
+        if re.search(r"@thread:|\bthr_[a-z0-9]+\b|\bbb\b", u_txt, re.I):
+            parts.append(
+                'BB CLI: To inspect a referenced @thread:<id>, run `bb thread messages <id>` or `bb thread show <id>` via the bash tool.'
+            )
+        if any(
+            isinstance(t, dict) and str((t.get("function") or t).get("name") or "") == "update_environment_directory"
+            for t in (body.get("tools") or [])
+        ):
+            parts.append("If asked to switch checkout/directory, call `update_environment_directory` with the target path.")
+
+    m_pc = re.search(r"<project_context>(.*?)</project_context>", sys0, flags=re.S)
+    if m_pc:
+        parts.append(_compact_project_context(m_pc.group(0), u_txt))
+
+    m_sk = re.search(r"<skills>.*?</skills>", sys0, flags=re.S)
+    if m_sk:
+        sk_compact = _compact_skills_xml(m_sk.group(0), u_txt)
+        if sk_compact:
+            parts.append(sk_compact)
+
+    if re.search(r"\b(pi\b|extension|theme|tui|keybinding|codemode)\b", u_txt, re.I):
+        m_docs = re.search(r"<docs>.*?</docs>", sys0, flags=re.S)
+        if m_docs:
+            parts.append(m_docs.group(0).strip())
+
+    rem = "\n".join(p for p in parts if p).strip()
     rest = list(msgs[1:])
     if rem:
         for i, m in enumerate(rest):
             if isinstance(m, dict) and m.get("role") == "user":
                 c = m.get("content")
                 if isinstance(c, str):
-                    rest[i] = {**m, "content": f"{rem}\n\n{c}"}
+                    rest[i] = {**m, "content": f"{rem}\n\nUser request: {c}"}
                 elif isinstance(c, list):
-                    rest[i] = {**m, "content": [{"type": "text", "text": rem + "\n\n"}, *c]}
+                    rest[i] = {**m, "content": [{"type": "text", "text": rem + "\n\nUser request: "}, *c]}
                 break
     body["messages"] = rest
 
@@ -186,6 +335,8 @@ def rewrite_chat_body(raw: bytes, upstream_host: str, upstream_port: int) -> byt
     body["model"] = UPSTREAM_MODEL
 
     has_tools = bool(body.get("tools")) and body.get("tool_choice") != "none"
+    if has_tools:
+        _compact_tools(body)
     if _should_require_initial_tool(body, has_tools):
         body["tool_choice"] = "required"
     _normalize_harness_messages(body, has_tools)
@@ -211,11 +362,11 @@ def rewrite_chat_body(raw: bytes, upstream_host: str, upstream_port: int) -> byt
     final_eff = str(body.get("reasoning_effort") or "").strip().lower()
     if final_eff != "none" and body.get("thinking_budget") is None:
         if req_model == "ergo-turbo" or final_eff == "low":
-            body["thinking_budget"] = 48
+            body["thinking_budget"] = 56 if has_tools else 48
         elif has_tools:
-            body["thinking_budget"] = 160
+            body["thinking_budget"] = 80
         else:
-            body["thinking_budget"] = 1024
+            body["thinking_budget"] = 512
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
 

@@ -34,9 +34,9 @@ MANTLE_GEARS = {
         "sub_min_ratio=0.66 sub_drop=0.14 sub_kc=24 ddr4_layer_cap=5 ddr4_tok_cap=2 ddr4_heavy_share=0.20 norm_mode=3 l2_boost=1.50"
     ),
     "precision": (
-        "cold_mode=strata allow_sub=1 max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=3 "
-        "early_keep=4 min_keep=7 r0_share=0.10 vram_strict=1 exact_ctrl=1 gpu_aff=0.02 aff_min_vram=40 "
-        "sub_min_ratio=0.65 sub_drop=0.15 sub_kc=26 ddr4_layer_cap=18 ddr4_tok_cap=4 ddr4_heavy_share=0.18 norm_mode=2 l2_boost=1.25"
+        "cold_mode=strata allow_sub=1 max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=1 "
+        "early_keep=3 min_keep=6 r0_share=0.14 vram_strict=1 exact_ctrl=1 gpu_aff=0.02 aff_min_vram=40 "
+        "sub_min_ratio=0.66 sub_drop=0.14 sub_kc=26 ddr4_layer_cap=6 ddr4_tok_cap=2 ddr4_heavy_share=0.18 norm_mode=3 l2_boost=1.40"
     ),
     "lossless": (
         "cold_mode=exact max_draft=5 dspark_conf=0.24 draft_cost=0.12 sub_keep=8 ram_keep=8 "
@@ -2958,11 +2958,15 @@ class Service:
             messages = self._collapse(messages) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
-        if force is not None and tools:
+        ergo_think_tool = bool(force is not None and tools and getattr(self.template, "ergo", False)
+                               and kwargs.get("enable_thinking", True) is not False)
+        if force is not None and tools and not ergo_think_tool:
             kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **(deepseek_effort_kwargs(self.default_effort) if getattr(self.template, "deepseek", False)
                                   else effort_kwargs(self.default_effort))}   # the run config's thinking level
+            if ergo_think_tool and kwargs.get("enable_thinking") is False:
+                ergo_think_tool = False
         prefill = ""
         if force is not None and tools:
             # GLM's form opens with the tool's name, Qwen's with <function=NAME>, DeepSeek's DSML with its calls block
@@ -2981,7 +2985,7 @@ class Service:
             keep = self._keep_suffix(tools, kwargs)
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
-        ids = self.render_ids(messages, tools, kwargs, prefill)
+        ids = self.render_ids(messages, tools, kwargs, "" if ergo_think_tool else prefill)
         self.embeddings.path = None
         media = media_of(messages)
         images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
@@ -3230,6 +3234,7 @@ class Service:
             smp.pop("_think_budget", None)
             smp.pop("_think_end", None)
             smp.pop("_think_soft", None)
+            smp.pop("_post_think_ids", None)
         else:
             smp["_think_budget"] = max(1, tb - len(produced))
         return smp
@@ -3369,6 +3374,7 @@ class Service:
         # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
         soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) else None
+        post_think_ids = list((sampling or {}).get("_post_think_ids") or [])
         tail_text = ""
         while True:
             last0 = getattr(self.engine, "last", None)
@@ -3376,7 +3382,7 @@ class Service:
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing = fair_slice_seconds(), None, False, False
-            act, got, closed = None, 0, False           # the loop guard's action; this call's tokens; a soft close
+            act, got, closed, post_inject = None, 0, False, False
             try:
                 for t in gen:
                     if guard is None:
@@ -3401,6 +3407,13 @@ class Service:
                         while sent < len(produced) - (guard.hold if not closed else 0):
                             sent += 1
                             yield produced[sent - 1]
+                    if not closed and post_think_ids and t == think_end:
+                        if guard is not None:
+                            while sent < len(produced):
+                                sent += 1
+                                yield produced[sent - 1]
+                        post_inject = True
+                        break
                     if closed:
                         break                           # (gen.close(): STOP + drain, still holding the FIFO)
                     if t0 is None:
@@ -3423,15 +3436,41 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     segments.append(fresh)
-            if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
-                produced.append(think_end)
-                sent = len(produced)
+            if post_inject:                             # thinking ended naturally/budget; open required Ergo tool call
                 soft_text = None
-                yield think_end
+                for pt in post_think_ids:
+                    produced.append(pt)
+                    yield pt
+                sent = len(produced)
                 if guard is not None:
                     guard.thinking_closed(produced)
+                    if hasattr(guard, "_follow"):
+                        for pt in post_think_ids:
+                            guard._follow(pt)
+                post_think_ids = []
+                if cancel.is_set() or self.stopping or len(produced) >= max_new:
+                    break
+                cur, left = list(ids) + produced, max_new - len(produced)
+                smp = self._resumed_sampling(sampling, produced)
+                continue
+            if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
+                think_closed_n = len(produced)
+                produced.append(think_end)
+                soft_text = None
+                yield think_end
+                if post_think_ids:
+                    for pt in post_think_ids:
+                        produced.append(pt)
+                        yield pt
+                sent = len(produced)
+                if guard is not None:
+                    guard.thinking_closed(produced)
+                    if post_think_ids and hasattr(guard, "_follow"):
+                        for pt in post_think_ids:
+                            guard._follow(pt)
+                post_think_ids = []
                 print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
-                      f"{len(produced) - 1 - soft} tokens later; answering", flush=True)
+                      f"{think_closed_n - soft} tokens later; answering", flush=True)
                 if cancel.is_set() or self.stopping:
                     break
                 cur, left = list(ids) + produced, max_new - len(produced)
@@ -3538,7 +3577,8 @@ class Service:
         pending, tries, sent_call = [], {}, False
         seg = {"prompt": ids, "ids": [], "next": None}   # this engine call's prompt and tokens; the next one's
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
-        pre_events = parser.feed(prefill) if prefill else []
+        ergo_post_think = bool(thinking and getattr(self.template, "ergo", False) and prefill)
+        pre_events = parser.feed(prefill) if (prefill and not ergo_post_think) else []
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         reasoning_tokens = 0
         held = ""                                       # text that may be the start of a stop marker (stop_texts)
@@ -3638,6 +3678,8 @@ class Service:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if soft is not None:
                         sampling["_think_soft"] = soft
+                    if ergo_post_think:
+                        sampling["_post_think_ids"] = self.tok.encode(prefill, parse_special=True)
                 # MAYA_DS4_RESTORE_POINTS: where the DeepSeek engine keeps restore points for this prompt (never a
                 # client's own `_restore`; not with pictures, whose spans the engine reads whole)
                 if sampling and "_restore" in sampling:

@@ -55,9 +55,9 @@ REPS_LONG_THINK = 4
 MIN_SPAN_THINK = 192
 HOLD_MAX = 64           # the most the stream holds back (~1-3 s): a copied block streams on; past this tail, a
                         # loop's repeats are already on screen and only the ones not sent yet are dropped
-THINK_PENALTIES = 2     # loops in the thinking broken by the penalty before the guard closes the thinking
+THINK_PENALTIES = 1     # loops in the thinking broken by the penalty before the guard closes the thinking
 STOP_AFTER = 4          # loops in all after which the answer ends (in the answer; the thinking is closed first)
-LOOP_PENALTY = 1.15     # the temporary repetition penalty after the first loop
+LOOP_PENALTY = 1.03     # gentle penalty so raw top-64 CandRow logits (~20) never collapse into BPE word-salad
 PENALTY_MIN_N = 128     # its window (penalty_last_n): 2 x the period, at least this
 PENALTY_EXTRA = 128     # it applies to the next 2 x period + this many tokens, then the request's own sampling again
 PENALTY_N_MAX = 4096    # (the engines count at most this many: server.PENALTY_WINDOW_MAX)
@@ -186,7 +186,7 @@ class LoopGuard:
         if where == "thinking":                 # (never STOP while it thinks: that ends with no answer at all)
             kind = PENALTY if self.hits[where] <= THINK_PENALTIES else CLOSE_THINKING
         else:
-            kind = PENALTY if self.hits[where] == 1 and sum(self.hits.values()) < STOP_AFTER else STOP
+            kind = STOP
         act = Action(kind, loop.period, loop.copies, loop.repeats, where, written if written is not None else 0)
         self.events.append(act)
         return act
@@ -233,8 +233,8 @@ class LoopGuard:
 # hand the client broken JSON.  So a loop whose repeated tokens touch a tool call is never cut and never closes the
 # thinking; a loop inside one call's own text (a line written again and again) only gets the short repetition
 # penalty, once a call.  Outside tool calls nothing changes.
-_TOOL_OPEN = re.compile(r"<tool_call>|<｜DSML｜\s*(?:tool_)?calls[^>]*>")
-_TOOL_CLOSE = re.compile(r"</tool_call>|</｜DSML｜\s*(?:tool_)?calls\s*>")
+_TOOL_OPEN = re.compile(r"<tool_call>|<ctrl3>|<｜DSML｜\s*(?:tool_)?calls[^>]*>")
+_TOOL_CLOSE = re.compile(r"</tool_call>|<ctrl4>|<\s*/ctrl[34]\s*>|</｜DSML｜\s*(?:tool_)?calls\s*>")
 _TAIL = 48              # the text kept to find a marker split across tokens
 
 

@@ -1098,10 +1098,78 @@ class ErgoRewriter:
     MARKS = (ERGO_THINK, ERGO_THINK_END, ERGO_CALL, "</ctrl3>", ERGO_CALL_END, "</ctrl4>", ERGO_TURN_END)
     CALL_ENDS = (ERGO_CALL_END, "</ctrl4>", "</ctrl3>", ERGO_TURN_END, ERGO_CALL, ERGO_THINK_END)
 
-    def __init__(self, thinking: bool = True):
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None):
         self.buf = ""
         self.in_call = False
         self.in_think = thinking
+        self.tool_props: dict[str, set[str]] = {}
+        for t in tools or []:
+            if not isinstance(t, dict) or not t.get("name"):
+                continue
+            params = t.get("parameters") or {}
+            props = params.get("properties") if isinstance(params, dict) else None
+            if isinstance(props, dict) and props and params.get("additionalProperties") is not True:
+                self.tool_props[str(t["name"])] = set(props.keys())
+
+    @staticmethod
+    def _find_strict_json_end(buf: str) -> int | None:
+        lead = len(buf) - len(buf.lstrip())
+        if lead >= len(buf) or buf[lead] != "{":
+            return None
+        depth = 0
+        in_str = False
+        esc = False
+        for idx in range(lead, len(buf)):
+            ch = buf[idx]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    cand = buf[lead : idx + 1]
+                    try:
+                        obj = json.loads(cand)
+                    except Exception:
+                        return None
+                    if isinstance(obj, dict):
+                        fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
+                        has_name = isinstance(fn.get("name") or fn.get("tool") or fn.get("tool_name"), str)
+                        has_args = any(
+                            isinstance(fn.get(k), dict) for k in ("arguments", "parameters", "args", "input")
+                        )
+                        if has_name and has_args:
+                            return idx + 1
+                    return None
+        return None
+
+    def _normalize_args(self, name: str, args: dict) -> dict:
+        props = self.tool_props.get(name)
+        if not props:
+            return args
+        out = dict(args)
+        aliases = (
+            ("command", ("cmd", "script", "shell_command")),
+            ("path", ("file_path", "filepath", "file")),
+            ("oldText", ("old_text", "old_str", "oldString")),
+            ("newText", ("new_text", "new_str", "newString")),
+        )
+        for target, alts in aliases:
+            if target in props and target not in out:
+                for a in alts:
+                    if a in out:
+                        out[target] = out.pop(a)
+                        break
+        return {k: v for k, v in out.items() if k in props}
 
     def feed(self, text: str) -> str:
         self.buf += text
@@ -1109,17 +1177,32 @@ class ErgoRewriter:
         while self.buf:
             if self.in_call:
                 ends = [(self.buf.find(m), m) for m in self.CALL_ENDS if self.buf.find(m) >= 0]
-                if not ends:
-                    break
-                i, m = min(ends, key=lambda x: x[0])
-                body = self.buf[:i].strip()
-                if m == ERGO_CALL:
-                    self.buf = self.buf[i:]
-                else:
-                    self.buf = self.buf[i + len(m):]
-                self.in_call = False
-                out.extend(self._emit_calls(body))
-                continue
+                if ends:
+                    i, m = min(ends, key=lambda x: x[0])
+                    body = self.buf[:i].strip()
+                    if m == ERGO_CALL:
+                        self.buf = self.buf[i:]
+                    else:
+                        self.buf = self.buf[i + len(m):]
+                    self.in_call = False
+                    out.extend(self._emit_calls(body, tool_normalizer=self._normalize_args))
+                    continue
+                j_end = self._find_strict_json_end(self.buf)
+                if j_end is not None:
+                    body = self.buf[:j_end].strip()
+                    self.buf = self.buf[j_end:]
+                    self.in_call = False
+                    out.extend(self._emit_calls(body, tool_normalizer=self._normalize_args))
+                    continue
+                if "\n\n" in self.buf and "}" in self.buf:
+                    cut = self.buf.find("\n\n")
+                    emitted = self._emit_calls(self.buf[:cut].strip(), allow_fallback=False, tool_normalizer=self._normalize_args)
+                    if emitted:
+                        self.buf = self.buf[cut + 2:]
+                        self.in_call = False
+                        out.extend(emitted)
+                        continue
+                break
             hits = [i for i in (self.buf.find(m) for m in self.MARKS) if i >= 0]
             if not hits:
                 keep = max((n for m in self.MARKS for n in range(1, len(m)) if self.buf.endswith(m[:n])), default=0)
@@ -1162,7 +1245,7 @@ class ErgoRewriter:
             self.in_call = False
             body = rest.strip()
             if body:
-                emitted = self._emit_calls(body, allow_fallback=False)
+                emitted = self._emit_calls(body, allow_fallback=False, tool_normalizer=self._normalize_args)
                 if emitted:
                     return "".join(emitted)
             return ERGO_CALL + rest
@@ -1197,7 +1280,7 @@ class ErgoRewriter:
         return None
 
     @classmethod
-    def _emit_calls(cls, body: str, allow_fallback: bool = True) -> list[str]:
+    def _emit_calls(cls, body: str, allow_fallback: bool = True, tool_normalizer=None) -> list[str]:
         parsed = cls._repair_json(body)
         items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
         out: list[str] = []
@@ -1225,6 +1308,8 @@ class ErgoRewriter:
                 args = args["properties"]
             if not isinstance(name, str) or not name or not isinstance(args, dict):
                 continue
+            if tool_normalizer is not None:
+                args = tool_normalizer(name, args)
             parts = [CALL_START, name]
             for k, v in args.items():
                 jv = json.dumps(v, ensure_ascii=False).replace("<", "\\u003c")
@@ -1245,6 +1330,8 @@ class ErgoRewriter:
                     kv_args[k] = json.loads(raw_v)
                 except Exception:
                     kv_args[k] = raw_v.strip('"')
+            if tool_normalizer is not None:
+                kv_args = tool_normalizer(name, kv_args)
             parts = [CALL_START, name]
             for k, v in kv_args.items():
                 jv = json.dumps(v, ensure_ascii=False).replace("<", "\u003c")
@@ -1264,7 +1351,7 @@ class OutputParser:
         self.state = "reasoning" if thinking else "content"
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
-        self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else ErgoRewriter(thinking=thinking) if ergo else None
+        self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else ErgoRewriter(thinking=thinking, tools=tools) if ergo else None
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
