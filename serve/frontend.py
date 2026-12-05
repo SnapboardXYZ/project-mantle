@@ -101,6 +101,11 @@ class ChatTemplate:
             kwargs.pop("reasoning_effort", None)
             kwargs["enable_thinking"] = not off
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
+            if messages and messages[0].get("role") in ("system", "developer"):
+                sys0 = _text_of(messages[0].get("content"))
+                if "You are Ergo" not in sys0:
+                    sys0 = "You are Ergo, a model built by Amazon. " + sys0
+                messages = [dict(messages[0], content=sys0), *messages[1:]]
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
         if self.minimax:
@@ -528,6 +533,8 @@ def openai_to_messages(req: dict, deepseek: bool = False) -> tuple[list[dict], l
         if role == "developer":
             role = "system"
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
+        if m.get("tool_call_id"):
+            out["tool_call_id"] = m["tool_call_id"]
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
         if m.get("tool_calls"):
@@ -537,7 +544,10 @@ def openai_to_messages(req: dict, deepseek: bool = False) -> tuple[list[dict], l
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
-                calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
+                item = {"function": {"name": fn.get("name"), "arguments": args or {}}}
+                if c.get("id"):
+                    item["id"] = c["id"]
+                calls.append(item)
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
             continue   # an empty turn is not rendered: a history of them teaches the model to answer with nothing
@@ -1085,7 +1095,8 @@ class ErgoRewriter:
     """Amazon-FMR/Ergo output stream rewriter (`<ctrl1>...<ctrl2>` reasoning and
     `<ctrl3>{"name":"N","arguments":{...}}<ctrl4>` JSON tool calls) -> OutputParser's GLM format."""
 
-    MARKS = (ERGO_THINK, ERGO_THINK_END, ERGO_CALL, ERGO_CALL_END, ERGO_TURN_END)
+    MARKS = (ERGO_THINK, ERGO_THINK_END, ERGO_CALL, "</ctrl3>", ERGO_CALL_END, "</ctrl4>", ERGO_TURN_END)
+    CALL_ENDS = (ERGO_CALL_END, "</ctrl4>", "</ctrl3>", ERGO_TURN_END, ERGO_CALL, ERGO_THINK_END)
 
     def __init__(self, thinking: bool = True):
         self.buf = ""
@@ -1097,13 +1108,17 @@ class ErgoRewriter:
         out: list[str] = []
         while self.buf:
             if self.in_call:
-                i = self.buf.find(ERGO_CALL_END)
-                if i < 0:
+                ends = [(self.buf.find(m), m) for m in self.CALL_ENDS if self.buf.find(m) >= 0]
+                if not ends:
                     break
+                i, m = min(ends, key=lambda x: x[0])
                 body = self.buf[:i].strip()
-                self.buf = self.buf[i + len(ERGO_CALL_END):]
+                if m == ERGO_CALL:
+                    self.buf = self.buf[i:]
+                else:
+                    self.buf = self.buf[i + len(m):]
                 self.in_call = False
-                out.append(self._emit_call(body))
+                out.extend(self._emit_calls(body))
                 continue
             hits = [i for i in (self.buf.find(m) for m in self.MARKS) if i >= 0]
             if not hits:
@@ -1127,9 +1142,16 @@ class ErgoRewriter:
                     out.append("</think>")
             elif self.buf.startswith(ERGO_CALL):
                 self.buf = self.buf[len(ERGO_CALL):]
+                if self.in_think:
+                    self.in_think = False
+                    out.append("</think>")
                 self.in_call = True
+            elif self.buf.startswith("</ctrl3>"):
+                self.buf = self.buf[len("</ctrl3>"):]
             elif self.buf.startswith(ERGO_CALL_END):
                 self.buf = self.buf[len(ERGO_CALL_END):]
+            elif self.buf.startswith("</ctrl4>"):
+                self.buf = self.buf[len("</ctrl4>"):]
             elif self.buf.startswith(ERGO_TURN_END):
                 self.buf = self.buf[len(ERGO_TURN_END):]
         return "".join(out)
@@ -1138,27 +1160,98 @@ class ErgoRewriter:
         rest, self.buf = self.buf, ""
         if self.in_call:
             self.in_call = False
+            body = rest.strip()
+            if body:
+                emitted = self._emit_calls(body, allow_fallback=False)
+                if emitted:
+                    return "".join(emitted)
             return ERGO_CALL + rest
         return rest
 
-    @staticmethod
-    def _emit_call(body: str) -> str:
-        try:
-            obj = json.loads(body)
-            name = obj.get("name")
-            args = obj.get("arguments", {})
+    @classmethod
+    def _repair_json(cls, s: str):
+        s = s.strip()
+        while s.endswith(">"):
+            s = s[:-1].strip()
+        if s.startswith("```"):
+            lines = s.splitlines()
+            if len(lines) >= 2:
+                s = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]).strip()
+        fix = s
+        # Repair IQ2_S token-glue patterns (`"name="read"`, `"arguments={"path="LICENSE"}}`, `"name:get_time"`, `{name:"read"}`)
+        fix = re.sub(r'([{\[,]\s*)([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]', r'\1"\2":', fix)
+        fix = re.sub(r'"([A-Za-z_][A-Za-z0-9_.-]*)"\s*=\s*', r'"\1":', fix)
+        fix = re.sub(r'"([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*"', r'"\1":"', fix)
+        fix = re.sub(r'"([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(\{|\[|-?\d|true\b|false\b|null\b)', r'"\1":\2', fix)
+        fix = re.sub(r'"([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*([^"{}\[\],\s][^"{}\[\],]*)"', r'"\1":"\2"', fix)
+        for cand in (s, fix):
+            for trim in (0, 1, 2):
+                base = cand[:-trim] if (trim and cand.endswith("}" * trim)) else (cand if not trim else None)
+                if not base:
+                    continue
+                for extra in ("", "}", "}}"):
+                    try:
+                        return json.loads(base + extra)
+                    except Exception:
+                        pass
+        return None
+
+    @classmethod
+    def _emit_calls(cls, body: str, allow_fallback: bool = True) -> list[str]:
+        parsed = cls._repair_json(body)
+        items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+        out: list[str] = []
+        for obj in items:
+            if not isinstance(obj, dict):
+                continue
+            fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
+            name = fn.get("name") or fn.get("tool") or fn.get("tool_name")
+            if "arguments" in fn:
+                args = fn["arguments"]
+            elif "parameters" in fn:
+                args = fn["parameters"]
+            elif "args" in fn:
+                args = fn["args"]
+            elif "input" in fn:
+                args = fn["input"]
+            else:
+                args = {k: v for k, v in fn.items() if k not in ("name", "tool", "tool_name", "type", "id", "function")}
             if isinstance(args, str):
-                args = json.loads(args) if args.strip() else {}
+                try:
+                    args = json.loads(args) if args.strip() else {}
+                except Exception:
+                    args = None
+            if isinstance(args, dict) and set(args.keys()) <= {"type", "properties", "required"} and isinstance(args.get("properties"), dict):
+                args = args["properties"]
             if not isinstance(name, str) or not name or not isinstance(args, dict):
-                raise ValueError("bad ergo call")
-        except Exception:
-            return CALL_START + body + CALL_END
-        parts = [CALL_START, name]
-        for k, v in args.items():
-            jv = json.dumps(v, ensure_ascii=False).replace("<", "\\u003c")
-            parts.append(f"{ARG_KEY}{k}{ARG_KEY_END}{ARG_VAL}{jv}{ARG_VAL_END}")
-        parts.append(CALL_END)
-        return "".join(parts)
+                continue
+            parts = [CALL_START, name]
+            for k, v in args.items():
+                jv = json.dumps(v, ensure_ascii=False).replace("<", "\\u003c")
+                parts.append(f"{ARG_KEY}{k}{ARG_KEY_END}{ARG_VAL}{jv}{ARG_VAL_END}")
+            parts.append(CALL_END)
+            out.append("".join(parts))
+        if out:
+            return out
+        m_name = re.search(r'"?(?:name|tool|tool_name)"?\s*[:=]\s*"?([A-Za-z0-9_.-]+)"?', body)
+        if m_name:
+            name = m_name.group(1)
+            kv_args = {}
+            for km in re.finditer(r'"?([A-Za-z_][A-Za-z0-9_.-]*)"?\s*[:=]\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true\b|false\b|null\b)', body):
+                k, raw_v = km.group(1), km.group(2)
+                if k in ("name", "tool", "tool_name", "type", "id", "function", "arguments", "parameters"):
+                    continue
+                try:
+                    kv_args[k] = json.loads(raw_v)
+                except Exception:
+                    kv_args[k] = raw_v.strip('"')
+            parts = [CALL_START, name]
+            for k, v in kv_args.items():
+                jv = json.dumps(v, ensure_ascii=False).replace("<", "\u003c")
+                parts.append(f"{ARG_KEY}{k}{ARG_KEY_END}{ARG_VAL}{jv}{ARG_VAL_END}")
+            parts.append(CALL_END)
+            return ["".join(parts)]
+        return [CALL_START + body + CALL_END] if (allow_fallback and re.fullmatch(r"[A-Za-z0-9_.-]+", body)) else []
 
 
 class OutputParser:

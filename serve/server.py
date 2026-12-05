@@ -1,27 +1,3 @@
-
-MANTLE_GEARS = {
-    "sprint": (
-        "cold_mode=strata max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=0 "
-        "early_keep=2 min_keep=3 r0_share=0.20 vram_strict=1 exact_ctrl=0 gpu_aff=0.05 aff_min_vram=40 "
-        "sub_min_ratio=0.63 sub_drop=0.15 sub_kc=26 ddr4_layer_cap=3 ddr4_heavy_share=0.22 norm_mode=3 l2_boost=1.65"
-    ),
-    "turbo": (
-        "cold_mode=strata max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=0 "
-        "early_keep=2 min_keep=3 r0_share=0.20 vram_strict=1 exact_ctrl=1 gpu_aff=0.05 aff_min_vram=40 "
-        "sub_min_ratio=0.65 sub_drop=0.14 sub_kc=24 ddr4_layer_cap=4 ddr4_heavy_share=0.22 norm_mode=3 l2_boost=1.65"
-    ),
-    "precision": (
-        "cold_mode=strata max_draft=5 dspark_conf=0.24 draft_cost=0.12 sub_keep=0 ram_keep=2 "
-        "early_keep=3 min_keep=5 r0_share=0.12 vram_strict=1 exact_ctrl=1 gpu_aff=0.03 aff_min_vram=40 "
-        "sub_min_ratio=0.74 sub_drop=0.10 sub_kc=18 ddr4_layer_cap=12 ddr4_heavy_share=0.18 norm_mode=3 l2_boost=1.50"
-    ),
-    "lossless": (
-        "cold_mode=exact max_draft=5 dspark_conf=0.24 draft_cost=0.12 sub_keep=8 ram_keep=8 "
-        "early_keep=8 min_keep=8 allow_sub=0 exact_ctrl=1 gpu_aff=0.0"
-    ),
-}
-_CURRENT_MANTLE_GEAR = {"gear": "turbo", "overrides": MANTLE_GEARS["turbo"]}
-
 """serve/server.py - plan v0.3 P8: OpenAI and Anthropic endpoints over any engine that maps token ids to tokens.
 
     python -m serve.server --engine mock --port 8095            (a scripted engine, for clients and tests)
@@ -45,6 +21,30 @@ The engine boundary is `Engine.generate(prompt_ids, max_new, sampling, cancel) -
 talks to it over stdin/stdout; `MockEngine` is a scripted stand-in that makes every API path testable without a GPU.
 """
 from __future__ import annotations
+
+MANTLE_GEARS = {
+    "sprint": (
+        "cold_mode=strata max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=0 "
+        "early_keep=2 min_keep=3 r0_share=0.20 vram_strict=1 exact_ctrl=1 gpu_aff=0.05 aff_min_vram=40 "
+        "sub_min_ratio=0.65 sub_drop=0.14 sub_kc=24 ddr4_layer_cap=4 ddr4_tok_cap=2 ddr4_heavy_share=0.22 norm_mode=3 l2_boost=1.65"
+    ),
+    "turbo": (
+        "cold_mode=strata max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=1 "
+        "early_keep=3 min_keep=6 r0_share=0.16 vram_strict=1 exact_ctrl=1 gpu_aff=0.04 aff_min_vram=40 "
+        "sub_min_ratio=0.66 sub_drop=0.14 sub_kc=24 ddr4_layer_cap=5 ddr4_tok_cap=2 ddr4_heavy_share=0.20 norm_mode=3 l2_boost=1.50"
+    ),
+    "precision": (
+        "cold_mode=strata allow_sub=1 max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=3 "
+        "early_keep=4 min_keep=7 r0_share=0.10 vram_strict=1 exact_ctrl=1 gpu_aff=0.02 aff_min_vram=40 "
+        "sub_min_ratio=0.65 sub_drop=0.15 sub_kc=26 ddr4_layer_cap=18 ddr4_tok_cap=4 ddr4_heavy_share=0.18 norm_mode=2 l2_boost=1.25"
+    ),
+    "lossless": (
+        "cold_mode=exact max_draft=5 dspark_conf=0.24 draft_cost=0.12 sub_keep=8 ram_keep=8 "
+        "early_keep=8 min_keep=8 allow_sub=0 exact_ctrl=1 gpu_aff=0.0"
+    ),
+}
+_CURRENT_MANTLE_GEAR = {"gear": "turbo", "overrides": MANTLE_GEARS["turbo"]}
+
 
 import argparse
 import collections
@@ -80,7 +80,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import ds4_vision, gpu_map, loop_guard, mm3_vision, models, savings  # noqa: E402
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
-from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, ERGO_CALL, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
                             EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, deepseek_effort_kwargs, deepseek_images,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
@@ -569,7 +569,7 @@ PENALTY_WINDOW_MAX = 4096
 # a request's sampling fields and their JSON type (True: an integer); llama.cpp's names for two of them
 SAMPLING_TYPES = (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                   ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
-                  ("penalty_last_n", True), ("seed", True))
+                  ("penalty_last_n", True), ("seed", True), ("thinking_budget", True))
 
 
 def check_request_sampling(req: dict) -> None:
@@ -2971,6 +2971,8 @@ class Service:
                 prefill = "\n\n<｜DSML｜ calls>\n" + (f'<｜DSML｜ invoke name="{force}">\n' if force else "")
             elif getattr(self.template, "minimax", False):
                 prefill = MINIMAX_NS + "<tool_call>\n" + (MINIMAX_NS + f'<invoke name="{force}">' if force else "")
+            elif getattr(self.template, "ergo", False):
+                prefill = ERGO_CALL + (f'{{"name":"{force}","arguments":' if force else '{"name":"')
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
         given["_prefill"] = prefill
@@ -3611,20 +3613,20 @@ class Service:
                 last_print = time.time()
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
-                in_think = bool(thinking) and self.think_end_id is not None and self.think_budget > 0
-                # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
-                # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
-                # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
-                # with a preferred floor of MAYA_GLM_THINK_RESERVE, 1024, capped at half the limit). A larger
-                # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
-                # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
-                # reasoning. The forced </think> also consumes one token of max_new, so account for it.
-                think_budget = self.think_budget
+                req_tb = (sampling or {}).get("thinking_budget")
+                eff_tb = req_tb if isinstance(req_tb, int) and not isinstance(req_tb, bool) and req_tb >= 0 else self.think_budget
+                in_think = bool(thinking) and self.think_end_id is not None and eff_tb > 0
+                # The thinking budget defaults to the config's ("thinking_budget"), overridden when a request passes
+                # its own `thinking_budget`; a request's max_tokens lowers it only when <= THINK_TINY_LIMIT (1024).
+                think_budget = eff_tb
                 soft = None                             # (the budget closed at a sentence's or line's end: _sliced)
                 if in_think and max_new and int(max_new) <= THINK_TINY_LIMIT:
                     reserve_floor = max(0, int(os.environ.get("STRATA_GLM_THINK_RESERVE", "1024") or 1024))
                     reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
                     think_budget = max(1, min(think_budget, int(max_new) - reserve - 1))
+                    grace = max(0, min(64, int(max_new) - reserve - think_budget - 1))
+                    if grace > 0:
+                        soft, think_budget = think_budget, think_budget + grace
                 elif in_think:
                     # the engine's own close THINK_GRACE tokens later (at most half the room max_tokens leaves after
                     # the budget); the reasoning ends at its first sentence or line end past the budget (#613)
@@ -3743,7 +3745,7 @@ class Service:
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 sampling = loop_guard.block_sampling(sampling, kept)
                                 parser, detok, held, said[:] = new_parser(), Detokenizer(self.tok), "", []
-                                in_think = bool(thinking) and self.think_end_id is not None and self.think_budget > 0
+                                in_think = bool(thinking) and self.think_end_id is not None and eff_tb > 0
                                 continue
                             if key is None:
                                 break
@@ -3759,7 +3761,7 @@ class Service:
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + suffix + steer
                             sampling = loop_guard.block_sampling(sampling, tries[key])
                             parser, detok, held, said[:] = new_parser(), Detokenizer(self.tok), "", []
-                            in_think = bool(thinking) and self.think_end_id is not None and self.think_budget > 0
+                            in_think = bool(thinking) and self.think_end_id is not None and eff_tb > 0
                             continue
                         seg["ids"].append(t)
                         if parser.state == "reasoning":
@@ -3799,7 +3801,7 @@ class Service:
                             else:
                                 answered = answered or ev.kind != "reasoning"
                                 yield "event", ev
-                            if single_tool and ev.kind == "tool_call" and ev.complete:
+                            if (single_tool or getattr(self.template, "ergo", False)) and ev.kind == "tool_call" and ev.complete:
                                 stopped = True
                                 break
                         if stopped:

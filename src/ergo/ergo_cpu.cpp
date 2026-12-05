@@ -95,7 +95,7 @@ void RouterConfig::load_env() {
 void route_layer(int layer, const float* logits, int T, const float* router_bias, float routed_scale,
                  const int* gpu0_slot, const int* gpu1_slot, ExpertStore* store, const RouterConfig& cfg,
                  LayerRoutePlan& out, uint64_t* prof_counts, const int* tok_ids, int prefill_tail_from) {
-    (void) prefill_tail_from;
+    // `prefill_tail_from` marks the final 4 prompt tokens (`999999` during decode).
     out.gpu[0].clear();
     out.gpu[1].clear();
     out.cpu.clear();
@@ -196,9 +196,10 @@ void route_layer(int layer, const float* logits, int T, const float* router_bias
             for (int b = 0; b < B; ++b) {
                 const int t = t0 + b;
                 const int tid = tok_ids ? tok_ids[t] : -1;
-                const bool is_ctrl_boundary = (tid == 9);
+                const bool is_ctrl_boundary = (tid == 2) || (tid >= 7 && tid <= 11) || (tid == 247) || (tid == 248);
                 tids_b[b] = tid;
-                ctrl_tok[b] = cfg.exact_ctrl && is_ctrl_boundary;
+                const bool is_prefill_tail = (t >= prefill_tail_from);
+                ctrl_tok[b] = is_prefill_tail || (cfg.exact_ctrl && is_ctrl_boundary);
 
                 const float* lg = logits + (size_t) t * E;
                 float* raw_s = raw_all[b];
@@ -296,7 +297,7 @@ void route_layer(int layer, const float* logits, int T, const float* router_bias
                 const int* pick = pick_all[b];
                 const float s_orig = s_orig_all[b];
                 const float q2_orig = q2_orig_all[b];
-                const bool is_ctrl_boundary = (tids_b[b] == 9);
+                const bool is_ctrl_boundary = (tids_b[b] == 2) || (tids_b[b] >= 7 && tids_b[b] <= 11) || (tids_b[b] == 247) || (tids_b[b] == 248);
 
                 // Token-ID intrinsic boundary protection on <ctrl2> (`tid == 9`, end-of-thinking):
                 const int tok_ram_keep = eff_ram_keep;

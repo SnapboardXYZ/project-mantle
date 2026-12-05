@@ -9,13 +9,14 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import urllib.request
 
 DEFAULT_LISTEN_HOST = os.environ.get("MANTLE_HOST", "0.0.0.0")
 DEFAULT_LISTEN_PORT = int(os.environ.get("MANTLE_PORT", "8080"))
 DEFAULT_UPSTREAM_HOST = os.environ.get("MANTLE_UPSTREAM_HOST", "127.0.0.1")
 DEFAULT_UPSTREAM_PORT = int(os.environ.get("MANTLE_UPSTREAM_PORT", "8052"))
-UPSTREAM_MODEL = os.environ.get("MANTLE_MODEL_NAME", "amazon-ergo-iq2s-mantle")
+UPSTREAM_MODEL = os.environ.get("MANTLE_MODEL_NAME", "amazon-ergo-iq2s-strata")
 
 CATALOG_IDS = [
     "ergo-turbo",
@@ -23,7 +24,8 @@ CATALOG_IDS = [
     "ergo-sprint",
     "ergo-precision",
     "ergo-lossless",
-    UPSTREAM_MODEL,
+    "amazon-ergo-iq2s-mantle",
+    "amazon-ergo-iq2s-strata",
 ]
 
 EFFORT_MAP = {
@@ -39,31 +41,138 @@ EFFORT_MAP = {
     "max": "max",
 }
 
-MODEL_GEAR_MAP = {
-    "ergo-sprint": ("sprint", "none"),
-    "ergo-turbo": ("turbo", "none"),
-    "ergo-full": ("turbo", None),
-    "ergo-precision": ("precision", None),
-    "ergo-lossless": ("lossless", None),
+GEAR_OVERRIDES = {
+    "sprint": (
+        "cold_mode=strata allow_sub=1 max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=0 "
+        "early_keep=2 min_keep=3 r0_share=0.20 vram_strict=1 exact_ctrl=1 gpu_aff=0.05 aff_min_vram=40 "
+        "sub_min_ratio=0.65 sub_drop=0.14 sub_kc=24 ddr4_layer_cap=4 ddr4_tok_cap=2 ddr4_heavy_share=0.22 norm_mode=3 l2_boost=1.65"
+    ),
+    "turbo": (
+        "cold_mode=strata allow_sub=1 max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=1 "
+        "early_keep=3 min_keep=6 r0_share=0.16 vram_strict=1 exact_ctrl=1 gpu_aff=0.04 aff_min_vram=40 "
+        "sub_min_ratio=0.66 sub_drop=0.14 sub_kc=24 ddr4_layer_cap=5 ddr4_tok_cap=2 ddr4_heavy_share=0.20 norm_mode=3 l2_boost=1.50"
+    ),
+    "precision": (
+        "cold_mode=strata allow_sub=1 max_draft=6 dspark_conf=0.22 draft_cost=0.10 sub_keep=0 ram_keep=3 "
+        "early_keep=4 min_keep=7 r0_share=0.10 vram_strict=1 exact_ctrl=1 gpu_aff=0.02 aff_min_vram=40 "
+        "sub_min_ratio=0.65 sub_drop=0.15 sub_kc=26 ddr4_layer_cap=18 ddr4_tok_cap=4 ddr4_heavy_share=0.18 norm_mode=2 l2_boost=1.25"
+    ),
+    "lossless": (
+        "cold_mode=exact allow_sub=0 max_draft=5 dspark_conf=0.24 draft_cost=0.12 sub_keep=8 ram_keep=8 "
+        "early_keep=8 min_keep=8 exact_ctrl=1 gpu_aff=0.0"
+    ),
 }
 
-_last_gear = "turbo"
+MODEL_GEAR_MAP = {
+    "ergo-sprint": ("sprint", "none"),
+    "ergo-turbo": ("turbo", "low"),
+    "ergo-full": ("turbo", "high"),
+    "ergo-precision": ("precision", "high"),
+    "ergo-lossless": ("lossless", "high"),
+}
+
+_last_gear: str | None = None
 
 
 def switch_upstream_gear_sync(upstream_host: str, upstream_port: int, gear: str) -> None:
     global _last_gear
     if gear == _last_gear:
         return
+    payload: dict[str, str] = {"gear": gear}
+    if gear in GEAR_OVERRIDES:
+        payload["overrides"] = GEAR_OVERRIDES[gear]
     try:
         req = urllib.request.Request(
             f"http://{upstream_host}:{upstream_port}/api/gear",
-            data=json.dumps({"gear": gear}).encode("utf-8"),
+            data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req, timeout=3):
             _last_gear = gear
     except Exception:
         pass
+
+
+def _sys_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            (p.get("text") or "") if isinstance(p, dict) else (p if isinstance(p, str) else "")
+            for p in content
+        )
+    return ""
+
+
+_ACTION_RE = re.compile(
+    r"\b(read|edit|write|bash|grep|glob|ls|inspect|examine|open|view|cat|search|find|list|"
+    r"run|execute|compile|build|test|commit|diff|patch|modify|refactor|git|npm|pytest|cargo|cmake|"
+    r"license|readme|makefile|dockerfile)\b"
+    r"|[\w./\\-]+\.[A-Za-z0-9]{1,8}\b",
+    re.I,
+)
+_NO_TOOL_RE = re.compile(r"\b(without (?:using )?(?:any )?tools?|do not use (?:any )?tools?)\b", re.I)
+
+
+def _should_require_initial_tool(body: dict, has_tools: bool) -> bool:
+    if not has_tools or body.get("tool_choice") not in (None, "auto"):
+        return False
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return False
+    last = msgs[-1]
+    if not isinstance(last, dict) or last.get("role") != "user":
+        return False
+    if any(isinstance(m, dict) and (m.get("role") == "tool" or m.get("tool_calls")) for m in msgs):
+        return False
+    u_txt = _sys_text(last.get("content")).strip()
+    if not u_txt or _NO_TOOL_RE.search(u_txt):
+        return False
+    tool_names = [
+        str((t.get("function") or t).get("name") or "")
+        for t in (body.get("tools") or [])
+        if isinstance(t, dict)
+    ]
+    for tn in tool_names:
+        if tn and re.search(rf"\b{re.escape(tn)}\b", u_txt, re.I):
+            return True
+    return bool(_ACTION_RE.search(u_txt))
+
+
+def _normalize_harness_messages(body: dict, has_tools: bool) -> None:
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return
+    m0 = msgs[0]
+    if not isinstance(m0, dict) or m0.get("role") not in ("system", "developer"):
+        return
+    sys0 = _sys_text(m0.get("content"))
+    is_pi_harness = "running inside pi, a coding agent harness" in sys0 or (
+        "<tools>" in sys0 and "<cwd>" in sys0
+    )
+    if not is_pi_harness:
+        return
+    cleaned = re.sub(r"<(?:tools|docs)>.*?</(?:tools|docs)>\s*", "", sys0, flags=re.S)
+    if has_tools:
+        cleaned = re.sub(r"<cwd>.*?</cwd>", "<cwd>\n.\n</cwd>", cleaned, flags=re.S)
+    else:
+        cleaned = re.sub(r"<(?:cwd|rules)>.*?</(?:cwd|rules)>\s*", "", cleaned, flags=re.S)
+        cleaned = cleaned.replace(
+            "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
+            "",
+        )
+    rem = cleaned.strip()
+    rest = list(msgs[1:])
+    if rem:
+        for i, m in enumerate(rest):
+            if isinstance(m, dict) and m.get("role") == "user":
+                c = m.get("content")
+                if isinstance(c, str):
+                    rest[i] = {**m, "content": f"{rem}\n\n{c}"}
+                elif isinstance(c, list):
+                    rest[i] = {**m, "content": [{"type": "text", "text": rem + "\n\n"}, *c]}
+                break
+    body["messages"] = rest
 
 
 def rewrite_chat_body(raw: bytes, upstream_host: str, upstream_port: int) -> bytes:
@@ -76,9 +185,14 @@ def rewrite_chat_body(raw: bytes, upstream_host: str, upstream_port: int) -> byt
     req_model = str(body.get("model") or "").strip().lower()
     body["model"] = UPSTREAM_MODEL
 
+    has_tools = bool(body.get("tools")) and body.get("tool_choice") != "none"
+    if _should_require_initial_tool(body, has_tools):
+        body["tool_choice"] = "required"
+    _normalize_harness_messages(body, has_tools)
+
     target_gear, default_eff = MODEL_GEAR_MAP.get(
         req_model,
-        (None, "none" if ("turbo" in req_model or "sprint" in req_model) else None),
+        ("turbo", "none" if ("turbo" in req_model or "sprint" in req_model) else None),
     )
     if target_gear:
         switch_upstream_gear_sync(upstream_host, upstream_port, target_gear)
@@ -87,10 +201,35 @@ def rewrite_chat_body(raw: bytes, upstream_host: str, upstream_port: int) -> byt
     if eff is not None:
         key = str(eff).strip().lower()
         if key in EFFORT_MAP:
-            body["reasoning_effort"] = EFFORT_MAP[key]
+            mapped = EFFORT_MAP[key]
+            if req_model == "ergo-turbo" and key == "medium":
+                mapped = "low"
+            body["reasoning_effort"] = "low" if (has_tools and mapped == "none" and req_model != "ergo-sprint") else mapped
     elif default_eff is not None:
-        body["reasoning_effort"] = default_eff
+        body["reasoning_effort"] = "low" if (has_tools and default_eff == "none" and req_model != "ergo-sprint") else default_eff
+
+    final_eff = str(body.get("reasoning_effort") or "").strip().lower()
+    if final_eff != "none" and body.get("thinking_budget") is None:
+        if req_model == "ergo-turbo" or final_eff == "low":
+            body["thinking_budget"] = 48
+        elif has_tools:
+            body["thinking_budget"] = 160
+        else:
+            body["thinking_budget"] = 1024
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+async def read_chunked_body(reader: asyncio.StreamReader) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        sz_line = await reader.readuntil(b"\r\n")
+        sz = int(sz_line.strip().split(b";", 1)[0], 16)
+        if sz == 0:
+            await reader.readuntil(b"\r\n")
+            break
+        chunks.append(await reader.readexactly(sz))
+        await reader.readexactly(2)
+    return b"".join(chunks)
 
 
 async def pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -129,6 +268,8 @@ async def handle_client(
                         "object": "model",
                         "status": {"value": "loaded"},
                         "meta": {"n_ctx": 16384},
+                        "context_length": 16384,
+                        "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
                     }
                     for mid in CATALOG_IDS
                 ],
@@ -136,7 +277,8 @@ async def handle_client(
             resp = (
                 b"HTTP/1.1 200 OK\r\n"
                 b"Content-Type: application/json\r\n"
-                + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("latin-1")
+                b"Connection: close\r\n"
+                + f"Content-Length: {len(payload)}\r\n\r\n".encode("latin-1")
                 + payload
             )
             c_writer.write(resp)
@@ -144,7 +286,8 @@ async def handle_client(
             return
 
         content_len = 0
-        out_hdrs = []
+        is_chunked = False
+        out_hdrs = [lines[0]]
         for h in lines[1:]:
             if not h:
                 continue
@@ -152,42 +295,68 @@ async def handle_client(
             if low.startswith("content-length:"):
                 content_len = int(h.split(":", 1)[1].strip())
                 continue
+            if low.startswith("transfer-encoding:") and "chunked" in low:
+                is_chunked = True
+                continue
+            if low.startswith("connection:"):
+                continue
             if low.startswith("host:"):
                 out_hdrs.append(f"Host: {upstream_host}:{upstream_port}")
                 continue
             out_hdrs.append(h)
+        out_hdrs.append("Connection: close")
 
-        body = await c_reader.readexactly(content_len) if content_len > 0 else b""
-        if method == "POST" and ("/chat/completions" in path or "/responses" in path) and body:
-            body = await asyncio.to_thread(rewrite_chat_body, body, upstream_host, upstream_port)
+        if is_chunked:
+            body = await read_chunked_body(c_reader)
+        elif content_len > 0:
+            body = await c_reader.readexactly(content_len)
+        else:
+            body = b""
+
+        if method == "POST" and ("/chat/completions" in path or "/responses" in path or "/messages" in path) and body:
+            body = rewrite_chat_body(body, upstream_host, upstream_port)
+
+        if is_chunked or content_len > 0 or body:
+            out_hdrs.append(f"Content-Length: {len(body)}")
 
         u_reader, u_writer = await asyncio.open_connection(upstream_host, upstream_port)
-        req_out = (
-            f"{lines[0]}\r\n"
-            + "\r\n".join(out_hdrs)
-            + f"\r\nContent-Length: {len(body)}\r\n\r\n"
-        ).encode("latin-1") + body
+        req_out = ("\r\n".join(out_hdrs) + "\r\n\r\n").encode("latin-1") + body
         u_writer.write(req_out)
         await u_writer.drain()
         await pipe_stream(u_reader, c_writer)
-    except Exception:
-        pass
+    except Exception as exc:
+        err = json.dumps({"error": {"message": f"mantle_router: {exc}", "type": "proxy_error"}}).encode("utf-8")
+        try:
+            c_writer.write(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                + f"Content-Length: {len(err)}\r\n\r\n".encode("latin-1")
+                + err
+            )
+            await c_writer.drain()
+        except Exception:
+            pass
     finally:
-        for w in (u_writer, c_writer):
-            if w is not None:
-                try:
-                    w.close()
-                except Exception:
-                    pass
+        if u_writer is not None:
+            try:
+                u_writer.close()
+                await u_writer.wait_closed()
+            except Exception:
+                pass
+        try:
+            c_writer.close()
+            await c_writer.wait_closed()
+        except Exception:
+            pass
 
 
-async def run_gateway(host: str, port: int, upstream_host: str, upstream_port: int) -> None:
+async def main_async(host: str, port: int, upstream_host: str, upstream_port: int) -> None:
     srv = await asyncio.start_server(
         lambda r, w: handle_client(r, w, upstream_host, upstream_port),
         host,
         port,
+        limit=32 * 1024 * 1024,
     )
-    print(f"[mantle-router] listening on http://{host}:{port} -> http://{upstream_host}:{upstream_port}", flush=True)
+    print(f"[mantle-router] {host}:{port} -> {upstream_host}:{upstream_port} (aliases={','.join(CATALOG_IDS)})", flush=True)
     async with srv:
         await srv.serve_forever()
 
@@ -198,8 +367,8 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=DEFAULT_LISTEN_PORT)
     ap.add_argument("--upstream-host", default=DEFAULT_UPSTREAM_HOST)
     ap.add_argument("--upstream-port", type=int, default=DEFAULT_UPSTREAM_PORT)
-    a = ap.parse_args()
-    asyncio.run(run_gateway(a.host, a.port, a.upstream_host, a.upstream_port))
+    args = ap.parse_args()
+    asyncio.run(main_async(args.host, args.port, args.upstream_host, args.upstream_port))
 
 
 if __name__ == "__main__":

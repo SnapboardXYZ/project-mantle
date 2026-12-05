@@ -203,7 +203,8 @@ int run_serve(ergo::ErgoEngine& eng, bool spec_on, bool suffix_on, float conf_fl
 #if defined(SIGPIPE)
     std::signal(SIGPIPE, SIG_IGN);
 #endif
-    ergo::RouterConfig base_rcfg = eng.router_config();
+    const ergo::RouterConfig init_rcfg = eng.router_config();
+    ergo::RouterConfig base_rcfg = init_rcfg;
 
     for (const std::string& l : eng.info_lines()) {
         std::printf("NOTE %s\n", l.c_str());
@@ -223,6 +224,7 @@ int run_serve(ergo::ErgoEngine& eng, bool spec_on, bool suffix_on, float conf_fl
     in.start();
 
     std::vector<int> state;
+    std::string last_gear_spec;
     strata::spec::SuffixDrafter suffix(4, 32);
     unsigned long long req_counter = 0;
     std::string line, err;
@@ -230,15 +232,20 @@ int run_serve(ergo::ErgoEngine& eng, bool spec_on, bool suffix_on, float conf_fl
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.rfind("GEAR ", 0) == 0) {
+            const std::string spec = line.substr(5);
             Req gr;
             GenOverrides gov;
-            if (parse_gen_line("GEN 1 " + line.substr(5) + " 1", gr, base_rcfg, gov)) {
+            if (parse_gen_line("GEN 1 " + spec + " 1", gr, init_rcfg, gov)) {
                 base_rcfg = gov.rcfg;
                 eng.router_config() = base_rcfg;
+                if (spec != last_gear_spec) {
+                    last_gear_spec = spec;
+                    state.clear();
+                }
                 if (gov.max_draft > 0) max_draft_def = gov.max_draft;
                 if (gr.conf >= 0.0f) conf_floor = gr.conf;
                 if (gov.draft_cost >= 0.0f) draft_cost = gov.draft_cost;
-                std::fprintf(stderr, "mantle-ergo: live gear updated (%s)\n", line.substr(5).c_str());
+                std::fprintf(stderr, "mantle-ergo: live gear updated (%s)\n", spec.c_str());
             }
             continue;
         }
